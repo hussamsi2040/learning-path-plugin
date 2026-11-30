@@ -955,64 +955,28 @@ export function mountPathHub(
     }
   }
 
-  async function updateNode(change: NodeInspectorChange): Promise<void> {
-    if (disposed || signal.aborted || !path || !selectedNodeId) return;
+  async function mutateNode(
+    operation: "paths.updateNode" | "errors.update" | "pivots.resolve" | "sessions.unlink",
+    input: object,
+    actionLabel: string,
+  ): Promise<void> {
+    const pathId = path?.id;
+    const nodeId = selectedNodeId;
+    const isCurrent = () => !disposed && !signal.aborted && selectedPathId === pathId;
+    if (!pathId || !nodeId || !isCurrent()) return;
     try {
-      const result = await ctx.call<PathResult & { path: LearningPath }>("paths.updateNode", {
-        pathId: path.id,
-        nodeId: selectedNodeId,
-        ...change,
-      });
-      if (disposed || signal.aborted) return;
-      path = result.path;
-      ensureSelection();
-      showError(null);
-      renderAll();
-    } catch (problem) {
-      if (disposed || signal.aborted) return;
-      showError(`Could not save the node change: ${problem instanceof Error ? problem.message : String(problem)}`);
-    }
-  }
-
-  async function updateError(errorId: string, change: ErrorLedgerChange): Promise<void> {
-    if (disposed || signal.aborted || !path || !selectedNodeId) return;
-    try {
-      const result = await ctx.call<PathResult & { path: LearningPath }>("errors.update", {
-        pathId: path.id,
-        nodeId: selectedNodeId,
-        errorId,
-        ...change,
-      });
-      if (disposed || signal.aborted) return;
-      path = result.path;
-      ensureSelection();
-      showError(null);
-      renderAll();
-    } catch (problem) {
-      if (disposed || signal.aborted) return;
-      showError(
-        `Could not update the error ledger: ${problem instanceof Error ? problem.message : String(problem)}`,
+      const result = await ctx.call<{ path: LearningPath; insertedNode?: PathNode | null }>(
+        operation, { ...input, pathId, nodeId },
       );
-    }
-  }
-
-  async function decidePivot(pivotId: string, decision: PivotDecision): Promise<void> {
-    if (disposed || signal.aborted || !path || !selectedNodeId) return;
-    try {
-      const result = await ctx.call<{
-        path: LearningPath;
-        insertedNode: PathNode | null;
-        changed: boolean;
-      }>("pivots.resolve", {
-        pathId: path.id,
-        nodeId: selectedNodeId,
-        pivotId,
-        action: decision,
-      });
-      if (disposed || signal.aborted) return;
+      if (!isCurrent()) return;
+      if (operation === "sessions.unlink") {
+        const token = loadToken;
+        await refreshChatStatuses(token, pathId);
+        if (!live(token) || !isCurrent()) return;
+      }
       path = result.path;
-      if (decision === "accept" && result.insertedNode) {
-        // Show the inserted repair node so its anchor and goal are visible.
+      if (result.insertedNode && selectedNodeId === nodeId) {
+        // Focus the repair node only if the learner is still on the original node.
         selectedNodeId = result.insertedNode.id;
         nodeDeselected = false;
       }
@@ -1020,11 +984,21 @@ export function mountPathHub(
       showError(null);
       renderAll();
     } catch (problem) {
-      if (disposed || signal.aborted) return;
-      showError(
-        `Could not ${decision} the pivot: ${problem instanceof Error ? problem.message : String(problem)}`,
-      );
+      if (!isCurrent()) return;
+      showError(`Could not ${actionLabel}: ${problem instanceof Error ? problem.message : String(problem)}`);
     }
+  }
+
+  function updateNode(change: NodeInspectorChange): Promise<void> {
+    return mutateNode("paths.updateNode", change, "save the node change");
+  }
+
+  function updateError(errorId: string, change: ErrorLedgerChange): Promise<void> {
+    return mutateNode("errors.update", { ...change, errorId }, "update the error ledger");
+  }
+
+  function decidePivot(pivotId: string, decision: PivotDecision): Promise<void> {
+    return mutateNode("pivots.resolve", { pivotId, action: decision }, `${decision} the pivot`);
   }
 
   async function discussPivot(pivot: PivotSuggestion, node: PathNode): Promise<void> {
@@ -1075,26 +1049,8 @@ export function mountPathHub(
     });
   }
 
-  async function unlinkSession(chatId: string): Promise<void> {
-    if (disposed || signal.aborted || !path || !selectedNodeId) return;
-    try {
-      const result = await ctx.call<{ path: LearningPath }>("sessions.unlink", {
-        pathId: path.id,
-        nodeId: selectedNodeId,
-        chatId,
-      });
-      if (disposed || signal.aborted) return;
-      path = result.path;
-      await refreshChatStatuses(loadToken, path.id);
-      if (disposed || signal.aborted) return;
-      showError(null);
-      renderAll();
-    } catch (problem) {
-      if (disposed || signal.aborted) return;
-      showError(
-        `Could not unlink the chat: ${problem instanceof Error ? problem.message : String(problem)}`,
-      );
-    }
+  function unlinkSession(chatId: string): Promise<void> {
+    return mutateNode("sessions.unlink", { chatId }, "unlink the chat");
   }
 
   /** A note may be created unlinked or linked to several nodes at once; the

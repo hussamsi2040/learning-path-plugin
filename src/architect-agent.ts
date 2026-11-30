@@ -343,6 +343,9 @@ function completeDraft(args: Record<string, unknown>, existing: LearningPath | n
     // Path-level preferences the draft does not mention survive refinement.
     ...(existing && existing.artifactDefault !== undefined ? { artifactDefault: existing.artifactDefault } : {}),
     ...args,
+    // Grouping is learner-owned; neither an omitted field nor a stale draft can change it.
+    tags: existing?.tags,
+    folder: existing?.folder,
     id: args.id ?? randomUUID(),
     architectChatId: chatId,
     modules: modules.map((rawModule) => {

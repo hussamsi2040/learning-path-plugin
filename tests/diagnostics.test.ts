@@ -517,3 +517,30 @@ test("path deletion removes only plugin records and orphaned uploads", async (t)
 
   await assert.rejects(h.call("paths.delete", { pathId: 42 }), /pathId must be a string/);
 });
+
+test("path deletion counts workspace filings as source references", async (t) => {
+  const directory = temporaryDirectory(t);
+  const h = host(t, { dataDirectory: directory });
+  await createConversation(h);
+  const workspacePath = makePath();
+  await savePath(h, workspacePath);
+  const { reference, item } = await h.call<{
+    reference: { sourceId: string; name: string; uploadedAt: string };
+    item: { id: string };
+  }>("workspace.saveSource", { pathId: workspacePath.id, name: "Shared.md", markdown: "Shared content" });
+  const spinePath = uploadedPath("path-source-spine", { ...reference, sourceId: reference.sourceId.toUpperCase() });
+  await savePath(h, spinePath);
+
+  const first = await h.call<{ removedSources: string[]; retainedSources: string[] }>(
+    "paths.delete", { pathId: spinePath.id },
+  );
+  assert.deepEqual(first.removedSources, []);
+  assert.deepEqual(first.retainedSources, [reference.sourceId]);
+  const store = openLearningPathStore(directory);
+  assert.equal(store.workspace(workspacePath.id)?.items[0]?.id, item.id);
+  assert.equal(store.readSource(reference.sourceId), "Shared content");
+
+  const last = await h.call<{ removedSources: string[] }>("paths.delete", { pathId: workspacePath.id });
+  assert.deepEqual(last.removedSources, [reference.sourceId]);
+  assert.equal(store.readSource(reference.sourceId), null);
+});

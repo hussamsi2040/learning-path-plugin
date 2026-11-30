@@ -277,6 +277,39 @@ test("node inspector persists progression and artifact choices and refreshes bad
   }
 });
 
+test("a delayed node edit does not repaint a different path", async () => {
+  const first = makePath();
+  const second = { ...first, id: "path-other", goal: "Study a different topic." };
+  const fixture = createViewFixture({ paths: [first, second], conversations: [snapshot("chat-architect")] });
+  const call = fixture.context.call;
+  let release!: () => void;
+  const pending = new Promise<void>((resolve) => { release = resolve; });
+  fixture.context.call = async <T>(name: string, input?: unknown): Promise<T> => {
+    const result = await call<T>(name, input);
+    if (name === "paths.updateNode") await pending;
+    return result;
+  };
+  try {
+    await mounted(fixture);
+    selectRoadmapCard(fixture.root, "n-concept");
+    const progression = fixture.root.querySelector<HTMLSelectElement>('select[aria-label="Progression"]')!;
+    setSelect(progression, "consolidated");
+    const pathSelect = fixture.root.querySelector<HTMLSelectElement>('select[aria-label="Learning path"]')!;
+    setSelect(pathSelect, second.id);
+    await fixture.flush();
+    const goal = fixture.root.querySelector(".lp-goal")!;
+    assert.equal(goal.textContent, second.goal);
+
+    release();
+    await fixture.flush();
+    assert.equal(goal.textContent, second.goal);
+    const savedNode = fixture.paths.get(first.id)!.modules[0]!.nodes.find((node) => node.id === "n-concept");
+    assert.equal(savedNode?.progression, "consolidated");
+  } finally {
+    fixture.restore();
+  }
+});
+
 test("Architect chat sends, shows busy state and adopts notification snapshots as Markdown turns", async () => {
   const path = makePath();
   const fixture = createViewFixture({

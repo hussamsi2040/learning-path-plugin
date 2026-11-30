@@ -768,16 +768,13 @@ export function openLearningPathStore(dataDirectory: string): LearningPathStore 
     atomicWrite(filename, lines.join("\n") + content);
   }
 
-  /** Read a workspace file, stripping its YAML frontmatter if present.
-   * Preserves the original content bytes including leading newlines. The
-   * frontmatter delimiter search starts after the opening fence, so a note
-   * whose *body* begins with `---` is never cut short. */
-  function readWorkspaceContentStripped(filename: string): string {
-    const raw = fs.readFileSync(filename, "utf8");
-    if (!raw.startsWith("---\n")) return raw;
-    const end = raw.indexOf("\n---\n", 4);
-    if (end === -1) return raw;
-    return raw.slice(end + 5);
+  const workspaceFrontmatterEnd = (raw: string): number =>
+    raw.startsWith("---\n") ? raw.indexOf("\n---\n", 4) : -1;
+
+  /** Strip only the first fenced header, preserving the body verbatim. */
+  function stripWorkspaceFrontmatter(raw: string): string {
+    const end = workspaceFrontmatterEnd(raw);
+    return end === -1 ? raw : raw.slice(end + 5);
   }
 
   /** The frontmatter fields the store writes into every content file: they
@@ -794,7 +791,6 @@ export function openLearningPathStore(dataDirectory: string): LearningPathStore 
   /** One content file under files/, with its parsed frontmatter and the item
    * content (frontmatter stripped, verbatim). */
   interface ScannedWorkspaceFile {
-    readonly filename: string;
     readonly frontmatter: WorkspaceFrontmatter;
     readonly content: string;
   }
@@ -816,8 +812,7 @@ export function openLearningPathStore(dataDirectory: string): LearningPathStore 
    * file carries no frontmatter, an id that is not a UUID, or a kind outside
    * the domain set — such a file never syncs; the store never guesses. */
   const parseWorkspaceFrontmatter = (raw: string): WorkspaceFrontmatter | null => {
-    if (!raw.startsWith("---\n")) return null;
-    const end = raw.indexOf("\n---\n", 4);
+    const end = workspaceFrontmatterEnd(raw);
     if (end === -1) return null;
     const fields: Record<string, string> = {};
     const links: WorkspaceItemLink[] = [];
@@ -864,10 +859,9 @@ export function openLearningPathStore(dataDirectory: string): LearningPathStore 
    * Regular files only — a symlink is never followed and an unparseable file
    * is never guessed at; both are left for the learner to notice. Names sort
    * so scanning is deterministic. */
-  const scanWorkspaceContentFiles = (filesDirectory: string): ScannedWorkspaceFile[] => {
+  function* scanWorkspaceContentFiles(filesDirectory: string): IterableIterator<ScannedWorkspaceFile> {
     const dirStat = fs.lstatSync(filesDirectory, { throwIfNoEntry: false });
-    if (!dirStat || !dirStat.isDirectory()) return [];
-    const scanned: ScannedWorkspaceFile[] = [];
+    if (!dirStat?.isDirectory()) return;
     for (const entry of fs.readdirSync(filesDirectory, { withFileTypes: true }).sort(
       (left, right) => (left.name < right.name ? -1 : left.name > right.name ? 1 : 0),
     )) {
@@ -880,11 +874,9 @@ export function openLearningPathStore(dataDirectory: string): LearningPathStore 
         continue; // a save race with an external editor; the next sync sees it
       }
       const frontmatter = parseWorkspaceFrontmatter(raw);
-      if (!frontmatter) continue;
-      scanned.push({ filename, frontmatter, content: readWorkspaceContentStripped(filename) });
+      if (frontmatter) yield { frontmatter, content: stripWorkspaceFrontmatter(raw) };
     }
-    return scanned;
-  };
+  }
 
   /** Every directory on a workspace's path must be a real, owned directory. */
   const ensureWorkspaceDirectories = (pathId: string): string => {
@@ -967,6 +959,25 @@ export function openLearningPathStore(dataDirectory: string): LearningPathStore 
   /** Content-bearing kinds own a file under `files/`; kind "source" references
    * the global sources store and must not carry one. */
   const requiresContentFile = (kind: WorkspaceItem["kind"]): boolean => kind !== "source";
+
+  function workspaceItemFile(pathId: string, itemId: string): string | null {
+    assertWorkspaceItemId(itemId);
+    const manifest = loadWorkspaceManifest(workspaceManifestFilename(pathId), pathId);
+    const item = manifest?.items.find((candidate) => candidate.id === itemId);
+    if (!item || !requiresContentFile(item.kind)) return null;
+    const filesDir = path.join(workspaceFilename(workspacesDirectory, pathId), WORKSPACE_FILES_DIRECTORY);
+    const filename = findWorkspaceContentFile(itemId, filesDir);
+    if (!filename) return null;
+    const fileStat = fs.lstatSync(filename, { throwIfNoEntry: false });
+    if (!fileStat) return null;
+    if (fileStat.isSymbolicLink()) {
+      throw new StoreError("unsafe", `Refusing to follow symlinked workspace file: ${filename}.`);
+    }
+    if (!fileStat.isFile()) {
+      throw new StoreError("corrupt", `Workspace path is not a regular file: ${filename}.`);
+    }
+    return filename;
+  }
 
   return {
     directory,
@@ -1173,9 +1184,8 @@ export function openLearningPathStore(dataDirectory: string): LearningPathStore 
     },
 
     saveWorkspaceItem(pathId, value, content) {
-      nodeIdsForPath(pathId);
-      const manifestFilename = workspaceManifestFilename(pathId);
-      const manifest = loadWorkspaceManifest(manifestFilename, pathId);
+      const nodeIds = nodeIdsForPath(pathId);
+      const manifest = loadWorkspaceManifest(workspaceManifestFilename(pathId), pathId);
       if (value === null || typeof value !== "object" || Array.isArray(value)) {
         throw new StoreError("io", "A workspace item needs an object with kind and title.");
       }
@@ -1213,7 +1223,7 @@ export function openLearningPathStore(dataDirectory: string): LearningPathStore 
       } else if (content !== undefined) {
         throw new StoreError("io", "A source workspace item references sources/ and carries no content file.");
       }
-      assertLinksResolve(item, nodeIdsForPath(pathId));
+      assertLinksResolve(item, nodeIds);
       if (item.kind === "source" && !isStoredSource(item.sourceId!)) {
         throw new StoreError(
           "io",
@@ -1239,10 +1249,9 @@ export function openLearningPathStore(dataDirectory: string): LearningPathStore 
     },
 
     updateWorkspaceItemMeta(pathId, itemId, value) {
-      nodeIdsForPath(pathId);
+      const nodeIds = nodeIdsForPath(pathId);
       assertWorkspaceItemId(itemId);
-      const manifestFilename = workspaceManifestFilename(pathId);
-      const manifest = loadWorkspaceManifest(manifestFilename, pathId);
+      const manifest = loadWorkspaceManifest(workspaceManifestFilename(pathId), pathId);
       if (!manifest) {
         throw new StoreError("io", `Path "${pathId}" has no workspace yet. No data was changed.`);
       }
@@ -1277,7 +1286,7 @@ export function openLearningPathStore(dataDirectory: string): LearningPathStore 
         candidate[key] = input[key];
       }
       const updated = parseWorkspaceItem(candidate);
-      assertLinksResolve(updated, nodeIdsForPath(pathId));
+      assertLinksResolve(updated, nodeIds);
       const nextManifest = parseWorkspaceManifest({
         schemaVersion: STORE_SCHEMA_VERSION,
         pathId,
@@ -1306,7 +1315,7 @@ export function openLearningPathStore(dataDirectory: string): LearningPathStore 
               link.to !== current.links[position]!.to || link.rel !== current.links[position]!.rel,
             );
           if (metaChanged) {
-            const content = readWorkspaceContentStripped(oldFile);
+            const content = stripWorkspaceFrontmatter(fs.readFileSync(oldFile, "utf8"));
             const newFile = path.join(filesDir, buildWorkspaceContentFilename(updated));
             writeWorkspaceContentFile(newFile, updated, content);
             if (newFile !== oldFile) {
@@ -1328,18 +1337,14 @@ export function openLearningPathStore(dataDirectory: string): LearningPathStore 
       const nodeIds = nodeIdsForPath(pathId);
       const manifest = loadWorkspaceManifest(workspaceManifestFilename(pathId), pathId);
       const filesDir = path.join(workspaceFilename(workspacesDirectory, pathId), WORKSPACE_FILES_DIRECTORY);
-      const scanned = scanWorkspaceContentFiles(filesDir);
-      if (!manifest && scanned.length === 0) return { manifest: null, changed: false };
-
       const items: WorkspaceItem[] = [...(manifest?.items ?? [])];
       // First file per id wins: a learner copying a file must not create ghosts.
-      const filesById = new Map<string, ScannedWorkspaceFile>();
-      for (const file of scanned) {
-        if (!filesById.has(file.frontmatter.id)) filesById.set(file.frontmatter.id, file);
-      }
-
+      const seen = new Set<string>();
       let changed = false;
-      for (const [itemId, file] of filesById) {
+      for (const file of scanWorkspaceContentFiles(filesDir)) {
+        const itemId = file.frontmatter.id;
+        if (seen.has(itemId)) continue;
+        seen.add(itemId);
         // Content bounds hold for external material exactly as for in-app
         // writes: empty and oversize files never sync.
         const byteSize = Buffer.byteLength(file.content, "utf8");
@@ -1355,7 +1360,7 @@ export function openLearningPathStore(dataDirectory: string): LearningPathStore 
           // never exceeded by external material; the domain validators are
           // the whole admission test — a file they refuse never materializes.
           if (file.frontmatter.kind === "source") continue;
-          if (items.length >= MAX_WORKSPACE_ITEMS) break;
+          if (items.length >= MAX_WORKSPACE_ITEMS) continue;
           try {
             items.push(
               parseWorkspaceItem({
@@ -1453,43 +1458,10 @@ export function openLearningPathStore(dataDirectory: string): LearningPathStore 
     },
 
     readWorkspaceItemContent(pathId, itemId) {
-      assertWorkspaceItemId(itemId);
-      const manifest = loadWorkspaceManifest(workspaceManifestFilename(pathId), pathId);
-      if (!manifest) return null;
-      const item = manifest.items.find((candidate) => candidate.id === itemId);
-      if (!item || item.kind === "source") return null;
-      const filesDir = path.join(workspaceFilename(workspacesDirectory, pathId), WORKSPACE_FILES_DIRECTORY);
-      const filename = findWorkspaceContentFile(itemId, filesDir);
-      if (!filename) return null;
-      const fileStat = fs.lstatSync(filename, { throwIfNoEntry: false });
-      if (!fileStat) return null;
-      if (fileStat.isSymbolicLink()) {
-        throw new StoreError("unsafe", `Refusing to follow symlinked workspace file: ${filename}.`);
-      }
-      if (!fileStat.isFile()) {
-        throw new StoreError("corrupt", `Workspace path is not a regular file: ${filename}.`);
-      }
-      return readWorkspaceContentStripped(filename);
+      const filename = workspaceItemFile(pathId, itemId);
+      return filename ? stripWorkspaceFrontmatter(fs.readFileSync(filename, "utf8")) : null;
     },
 
-    workspaceItemFile(pathId, itemId) {
-      assertWorkspaceItemId(itemId);
-      const manifest = loadWorkspaceManifest(workspaceManifestFilename(pathId), pathId);
-      if (!manifest) return null;
-      const item = manifest.items.find((candidate) => candidate.id === itemId);
-      if (!item || item.kind === "source") return null;
-      const filesDir = path.join(workspaceFilename(workspacesDirectory, pathId), WORKSPACE_FILES_DIRECTORY);
-      const filename = findWorkspaceContentFile(itemId, filesDir);
-      if (!filename) return null;
-      const fileStat = fs.lstatSync(filename, { throwIfNoEntry: false });
-      if (!fileStat) return null;
-      if (fileStat.isSymbolicLink()) {
-        throw new StoreError("unsafe", `Refusing to follow symlinked workspace file: ${filename}.`);
-      }
-      if (!fileStat.isFile()) {
-        throw new StoreError("corrupt", `Workspace path is not a regular file: ${filename}.`);
-      }
-      return filename;
-    },
+    workspaceItemFile,
   };
 }

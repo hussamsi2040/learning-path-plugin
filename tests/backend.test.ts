@@ -402,7 +402,9 @@ test("refinement reads ids back, preserves learner state and path preferences", 
 
   await h.call("paths.updateNode", { pathId: stored.id, nodeId: first.id, progression: "consolidated" });
 
-  // The model echoes a stale snapshot of node state and omits the path-level preference.
+  await h.call("paths.updateMeta", { pathId: stored.id, tags: ["graphics"], folder: "Rendering/Shaders" });
+
+  // The model echoes a stale snapshot of node state and omits the path-level preferences.
   const refined = await h.runTool<ToolResult>("save_learning_path", {
     id: stored.id, title: "Shaders, refined", goal: draft.goal, sourceSpine: draft.sourceSpine,
     modules: [{ id: stored.modules[0].id, title: "Randomness", nodes: [
@@ -417,6 +419,8 @@ test("refinement reads ids back, preserves learner state and path preferences", 
   const after = (await h.call<{ path: any }>("paths.get", { id: stored.id })).path;
   assert.equal(after.title, "Shaders, refined");
   assert.equal(after.artifactDefault, "relational_map", "an omitted path preference survives refinement");
+  assert.deepEqual(after.tags, ["graphics"]);
+  assert.equal(after.folder, "Rendering/Shaders");
   assert.equal(after.modules[0].nodes[0].progression, "consolidated", "stale model state never overwrites progress");
   assert.equal(after.modules[0].nodes[2].progression, "unstarted");
   assert.deepEqual(after.modules[0].nodes[2].interleavesNodeIds, [first.id, second.id]);

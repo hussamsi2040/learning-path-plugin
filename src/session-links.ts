@@ -52,7 +52,7 @@ export function findChatLink(
   return null;
 }
 
-function replaceNode(
+export function replaceNode(
   path: LearningPath,
   nodeId: string,
   update: (node: PathNode) => PathNode,
