@@ -284,7 +284,10 @@ export function mountPathHub(
    * refreshes and node switches (the ledger is for the path, not one node);
    * a closed window or a new path resets to the details tab. */
   let inspectorTab: "details" | "workspace" = "details";
-  let refineOpen = false;
+  /** Whether the Architect pane is visible. Visibility is separate from
+   * refinement: Create a Path also opens the pane, but on a fresh draft rather
+   * than the selected path's conversation. */
+  let architectOpen = false;
   /** Path whose Architect conversation was last opened automatically. Background
    * refreshes for the same path never switch away from the conversation in view. */
   let autoLoadedPathId: string | null = null;
@@ -799,13 +802,16 @@ export function mountPathHub(
     }
 
     createButton.update({ disabled: false });
+    // The toggle reads "on" only while the pane shows the selected path's own
+    // conversation — never while it is open on a fresh new-path draft.
+    const refineOn = architectOpen && path?.architectChatId === pane.conversationId();
     refineButton.update({
-      label: refineOpen ? "Refine Path · on" : "Refine Path",
-      variant: refineOpen ? "secondary" : "outline",
+      label: refineOn ? "Refine Path · on" : "Refine Path",
+      variant: refineOn ? "secondary" : "outline",
     });
     exportButton.update({ disabled: path === null });
     // Keep the Architect visible while there is no path yet: that is how one is made.
-    architectContainer.hidden = !refineOpen && summaries.length > 0;
+    architectContainer.hidden = !architectOpen && summaries.length > 0;
     // With the Architect pane closed, the path roadmap owns the whole
     // section instead of an empty second grid column.
     body.classList.toggle("lp-hub-body-single", architectContainer.hidden);
@@ -910,11 +916,20 @@ export function mountPathHub(
       showError(null);
       renderAll();
 
-      if (path?.architectChatId && !pane.isNewDraft() && path.id !== autoLoadedPathId) {
+      // Background refreshes sync the pane to the selected path's
+      // conversation, but never steal a conversation no path claims: a
+      // new-path run in progress keeps the screen until it saves (or the
+      // learner explicitly switches).
+      const paneChat = pane.conversationId();
+      const paneClaimed =
+        paneChat === null || summaries.some((entry) => entry.architectChatId === paneChat);
+      if (path?.architectChatId && paneClaimed && !pane.isNewDraft() && path.id !== autoLoadedPathId) {
         autoLoadedPathId = path.id;
-        if (pane.conversationId() !== path.architectChatId) {
+        if (paneChat !== path.architectChatId) {
           await pane.load(path.architectChatId);
         }
+        // The conversation id drives the toggle label; repaint once it is in.
+        renderHeader();
       }
     } catch (problem) {
       if (!live(token)) return;
@@ -935,67 +950,33 @@ export function mountPathHub(
     if (path?.id === pathId && path.architectChatId && pane.isNewDraft()) {
       autoLoadedPathId = path.id;
       await pane.load(path.architectChatId);
+      // The conversation id drives the toggle label; repaint once it is in.
+      renderHeader();
     }
   }
 
-  async function updateNode(change: NodeInspectorChange): Promise<void> {
-    if (disposed || signal.aborted || !path || !selectedNodeId) return;
+  async function mutateNode(
+    operation: "paths.updateNode" | "errors.update" | "pivots.resolve" | "sessions.unlink",
+    input: object,
+    actionLabel: string,
+  ): Promise<void> {
+    const pathId = path?.id;
+    const nodeId = selectedNodeId;
+    const isCurrent = () => !disposed && !signal.aborted && selectedPathId === pathId;
+    if (!pathId || !nodeId || !isCurrent()) return;
     try {
-      const result = await ctx.call<PathResult & { path: LearningPath }>("paths.updateNode", {
-        pathId: path.id,
-        nodeId: selectedNodeId,
-        ...change,
-      });
-      if (disposed || signal.aborted) return;
-      path = result.path;
-      ensureSelection();
-      showError(null);
-      renderAll();
-    } catch (problem) {
-      if (disposed || signal.aborted) return;
-      showError(`Could not save the node change: ${problem instanceof Error ? problem.message : String(problem)}`);
-    }
-  }
-
-  async function updateError(errorId: string, change: ErrorLedgerChange): Promise<void> {
-    if (disposed || signal.aborted || !path || !selectedNodeId) return;
-    try {
-      const result = await ctx.call<PathResult & { path: LearningPath }>("errors.update", {
-        pathId: path.id,
-        nodeId: selectedNodeId,
-        errorId,
-        ...change,
-      });
-      if (disposed || signal.aborted) return;
-      path = result.path;
-      ensureSelection();
-      showError(null);
-      renderAll();
-    } catch (problem) {
-      if (disposed || signal.aborted) return;
-      showError(
-        `Could not update the error ledger: ${problem instanceof Error ? problem.message : String(problem)}`,
+      const result = await ctx.call<{ path: LearningPath; insertedNode?: PathNode | null }>(
+        operation, { ...input, pathId, nodeId },
       );
-    }
-  }
-
-  async function decidePivot(pivotId: string, decision: PivotDecision): Promise<void> {
-    if (disposed || signal.aborted || !path || !selectedNodeId) return;
-    try {
-      const result = await ctx.call<{
-        path: LearningPath;
-        insertedNode: PathNode | null;
-        changed: boolean;
-      }>("pivots.resolve", {
-        pathId: path.id,
-        nodeId: selectedNodeId,
-        pivotId,
-        action: decision,
-      });
-      if (disposed || signal.aborted) return;
+      if (!isCurrent()) return;
+      if (operation === "sessions.unlink") {
+        const token = loadToken;
+        await refreshChatStatuses(token, pathId);
+        if (!live(token) || !isCurrent()) return;
+      }
       path = result.path;
-      if (decision === "accept" && result.insertedNode) {
-        // Show the inserted repair node so its anchor and goal are visible.
+      if (result.insertedNode && selectedNodeId === nodeId) {
+        // Focus the repair node only if the learner is still on the original node.
         selectedNodeId = result.insertedNode.id;
         nodeDeselected = false;
       }
@@ -1003,22 +984,34 @@ export function mountPathHub(
       showError(null);
       renderAll();
     } catch (problem) {
-      if (disposed || signal.aborted) return;
-      showError(
-        `Could not ${decision} the pivot: ${problem instanceof Error ? problem.message : String(problem)}`,
-      );
+      if (!isCurrent()) return;
+      showError(`Could not ${actionLabel}: ${problem instanceof Error ? problem.message : String(problem)}`);
     }
+  }
+
+  function updateNode(change: NodeInspectorChange): Promise<void> {
+    return mutateNode("paths.updateNode", change, "save the node change");
+  }
+
+  function updateError(errorId: string, change: ErrorLedgerChange): Promise<void> {
+    return mutateNode("errors.update", { ...change, errorId }, "update the error ledger");
+  }
+
+  function decidePivot(pivotId: string, decision: PivotDecision): Promise<void> {
+    return mutateNode("pivots.resolve", { pivotId, action: decision }, `${decision} the pivot`);
   }
 
   async function discussPivot(pivot: PivotSuggestion, node: PathNode): Promise<void> {
     if (disposed || signal.aborted) return;
-    refineOpen = true;
+    architectOpen = true;
     renderHeader();
     // A pivot belongs to this path: discuss it in the path's own Architect
     // conversation, not in an unsent new-path draft or another path's chat.
     if (path?.architectChatId && pane.conversationId() !== path.architectChatId) {
       await pane.load(path.architectChatId);
       if (disposed || signal.aborted) return;
+      // The conversation id drives the toggle label; repaint once it is in.
+      renderHeader();
     }
     await pane.discuss(pivotDiscussionPrompt(pivot, node));
   }
@@ -1056,26 +1049,8 @@ export function mountPathHub(
     });
   }
 
-  async function unlinkSession(chatId: string): Promise<void> {
-    if (disposed || signal.aborted || !path || !selectedNodeId) return;
-    try {
-      const result = await ctx.call<{ path: LearningPath }>("sessions.unlink", {
-        pathId: path.id,
-        nodeId: selectedNodeId,
-        chatId,
-      });
-      if (disposed || signal.aborted) return;
-      path = result.path;
-      await refreshChatStatuses(loadToken, path.id);
-      if (disposed || signal.aborted) return;
-      showError(null);
-      renderAll();
-    } catch (problem) {
-      if (disposed || signal.aborted) return;
-      showError(
-        `Could not unlink the chat: ${problem instanceof Error ? problem.message : String(problem)}`,
-      );
-    }
+  function unlinkSession(chatId: string): Promise<void> {
+    return mutateNode("sessions.unlink", { chatId }, "unlink the chat");
   }
 
   /** A note may be created unlinked or linked to several nodes at once; the
@@ -1233,9 +1208,13 @@ export function mountPathHub(
       size: "sm",
       onClick: () => {
         if (signal.aborted || disposed) return;
-        refineOpen = true;
-        renderHeader();
+        // Opening the pane on a fresh draft is creation, not refinement: the
+        // toggle label stays off, and pressing Refine Path still loads the
+        // selected path's conversation. Render only after the draft is open,
+        // or the label still reads the conversation startNew cleared.
+        architectOpen = true;
         pane.startNew();
+        renderHeader();
       },
     },
     { signal },
@@ -1248,17 +1227,25 @@ export function mountPathHub(
       label: "Refine Path",
       variant: "outline",
       size: "sm",
-      onClick: () => {
+      onClick: async () => {
         if (signal.aborted || disposed) return;
-        refineOpen = !refineOpen;
+        // Already refining the selected path: the toggle closes the pane.
+        if (architectOpen && path?.architectChatId === pane.conversationId()) {
+          architectOpen = false;
+          renderHeader();
+          return;
+        }
+        architectOpen = true;
         renderHeader();
-        if (!refineOpen) return;
-        // Refine Path always means the selected path's conversation, even over an unsent draft.
+        // Refine Path always means the selected path's conversation, even over
+        // an unsent draft or a new-path run in progress.
         if (path?.architectChatId) {
-          if (pane.conversationId() !== path.architectChatId) void pane.load(path.architectChatId);
+          if (pane.conversationId() !== path.architectChatId) await pane.load(path.architectChatId);
         } else if (!pane.conversationId()) {
           pane.startNew();
         }
+        // The conversation id drives the toggle label; repaint once it is in.
+        renderHeader();
       },
     },
     { signal },

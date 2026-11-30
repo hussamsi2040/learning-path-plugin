@@ -58,7 +58,10 @@ import { registerNativeBridge } from "./native-bridge.ts";
 import {
   addChildLink,
   findChatLink,
+  findNode as findNodeById,
+  orderedNodes,
   removeChildLink,
+  replaceNode,
   resolvePivotSuggestion,
   updateErrorEntry,
 } from "./session-links.ts";
@@ -225,15 +228,15 @@ function readFolderInput(value: unknown): string | null | undefined {
   }
 }
 
-/** Uploaded source ids a path references, so deletion can remove only orphans. */
-function sourceIdsForPath(path: LearningPath): readonly string[] {
-  const ids = new Set<string>();
-  if (path.sourceSpine.mode === "uploaded") {
-    for (const source of path.sourceSpine.sources) ids.add(source.sourceId);
-  } else {
-    for (const source of path.sourceSpine.supplements ?? []) ids.add(source.sourceId);
+/** Include both the curriculum and the learner's filed workspace sources. */
+function sourceIdsForPath(store: LearningPathStore, path: LearningPath): Set<string> {
+  const spine = path.sourceSpine;
+  const uploads = spine.mode === "uploaded" ? spine.sources : spine.supplements ?? [];
+  const ids = new Set(uploads.map((source) => source.sourceId.toLowerCase()));
+  for (const item of store.workspace(path.id)?.items ?? []) {
+    if (item.kind === "source" && item.sourceId) ids.add(item.sourceId.toLowerCase());
   }
-  return [...ids];
+  return ids;
 }
 
 function preferenceModel(preferences: ArchitectPreferences | undefined): ArchitectModelConfig | null {
@@ -247,12 +250,8 @@ function preferenceModel(preferences: ArchitectPreferences | undefined): Archite
   };
 }
 
-function findNodeById(path: LearningPath, nodeId: string): PathNode | null {
-  return path.modules.flatMap((module) => module.nodes).find((node) => node.id === nodeId) ?? null;
-}
-
 function summarize(path: LearningPath): PathSummary {
-  const nodes = path.modules.flatMap((module) => module.nodes);
+  const nodes = orderedNodes(path);
   const nodeStates: Record<PathNode["progression"], number> = {
     unstarted: 0,
     in_progress: 0,
@@ -304,35 +303,6 @@ function nativeSession(ctx: PluginBackendContext, chatId: string) {
   } catch {
     return null;
   }
-}
-
-/** One inspector edit: progression and/or the per-node artifact override.
- * Everything else in the path (identity, ordering, createdAt) is preserved. */
-function updateNodeInPath(
-  path: LearningPath,
-  nodeId: string,
-  progression: PathNode["progression"] | undefined,
-  artifactConfig: ArtifactConfig | null | undefined,
-): LearningPath {
-  let found = false;
-  const modules = path.modules.map((module) => ({
-    ...module,
-    nodes: module.nodes.map((node) => {
-      if (node.id !== nodeId) return node;
-      found = true;
-      return {
-        ...node,
-        ...(progression === undefined ? {} : { progression }),
-        ...(artifactConfig === undefined ? {} : { artifactConfig }),
-      } satisfies PathNode;
-    }),
-  }));
-  if (!found) throw new Error(`Unknown node: ${nodeId}`);
-  return {
-    ...path,
-    updatedAt: new Date().toISOString(),
-    modules,
-  };
 }
 
 /** The OS file-manager command per platform; every other platform falls back
@@ -741,6 +711,9 @@ export function activate(ctx: PluginBackendContext, options: BackendActivationOp
     const path = store.path(pathId);
     if (!path) throw new Error(`Unknown path: ${pathId}`);
 
+    const existing = findNodeById(path, nodeId);
+    if (!existing) throw new Error(`Unknown node: ${nodeId}`);
+
     let artifactConfig: ArtifactConfig | null | undefined;
     if (hasArtifact) {
       if (value.artifactType === null) {
@@ -754,17 +727,24 @@ export function activate(ctx: PluginBackendContext, options: BackendActivationOp
             `artifactType must be null or one of: ${ARTIFACT_TYPES.join(", ")}.`,
           );
         }
-        const existing = path.modules
-          .flatMap((module) => module.nodes)
-          .find((node) => node.id === nodeId);
         artifactConfig =
-          existing?.artifactConfig?.type === value.artifactType
+          existing.artifactConfig?.type === value.artifactType
             ? existing.artifactConfig
             : { type: value.artifactType as ArtifactConfig["type"] };
       }
     }
 
-    const saved = store.savePath(updateNodeInPath(path, nodeId, progression, artifactConfig));
+    const updated = replaceNode(
+      path,
+      nodeId,
+      (node) => ({
+        ...node,
+        ...(progression === undefined ? {} : { progression }),
+        ...(artifactConfig === undefined ? {} : { artifactConfig }),
+      }),
+      new Date().toISOString(),
+    );
+    const saved = store.savePath(updated);
     emit(EVENT_PATHS_CHANGED, {
       id: saved.id,
       nodeId,
@@ -903,15 +883,18 @@ export function activate(ctx: PluginBackendContext, options: BackendActivationOp
       };
     }
 
-    const sourceIds = sourceIdsForPath(path);
-    const chatIds = new Set(
-      path.modules
-        .flatMap((module) => module.nodes)
-        .flatMap((node) => node.childSessions.map((link) => link.chatId)),
-    );
+    const sourceIds = sourceIdsForPath(store, path);
+    const chatIds = new Set(orderedNodes(path).flatMap((node) => node.childSessions.map((link) => link.chatId)));
+    const stillReferenced = new Set<string>();
+    // Read references before deleting anything: an unreadable workspace is
+    // not evidence that its sources are unreferenced.
+    if (sourceIds.size > 0) {
+      for (const other of store.paths()) {
+        if (other.id === pathId) continue;
+        for (const sourceId of sourceIdsForPath(store, other)) stillReferenced.add(sourceId);
+      }
+    }
     const deleted = store.deletePath(pathId);
-
-    const stillReferenced = new Set(store.paths().flatMap(sourceIdsForPath));
     const removedSources: string[] = [];
     const retainedSources: string[] = [];
     for (const sourceId of sourceIds) {

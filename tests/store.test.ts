@@ -609,7 +609,7 @@ test("workspace writes require an existing path and validate links against real 
   );
 });
 
-test("the 300-item cap is enforced by the resulting manifest, not just one save", (t) => {
+test("a full workspace refuses new items but still syncs edits to existing notes", (t) => {
   const dir = directory(t);
   const store = openLearningPathStore(dir);
   store.savePath(makePath());
@@ -625,7 +625,21 @@ test("the 300-item cap is enforced by the resulting manifest, not just one save"
     () => store.saveWorkspaceItem(makePath().id, { kind: "note", title: "One too many", addedBy: "learner" }, "c"),
     /items: a workspace carries at most 300 items/,
   );
-  assert.equal(fs.readdirSync(path.join(dir, WORKSPACES_DIRECTORY, makePath().id, WORKSPACE_FILES_DIRECTORY)).length, 300);
+  const filesDir = path.join(dir, WORKSPACES_DIRECTORY, makePath().id, WORKSPACE_FILES_DIRECTORY);
+  assert.equal(fs.readdirSync(filesDir).length, 300);
+  const first = store.workspace(makePath().id)!.items[0]!;
+  const filename = store.workspaceItemFile(makePath().id, first.id)!;
+  const raw = fs.readFileSync(filename, "utf8");
+  const externalId = "11111111-2222-3333-4444-555555555555";
+  // Sort the extra item before the edit so syncing must skip it and keep going.
+  fs.writeFileSync(path.join(filesDir, "aaa-extra.md"), raw.replace(first.id, externalId));
+  fs.writeFileSync(filename, raw.replace('title: "Note 0"', 'title: "Edited note"'));
+
+  const result = store.syncWorkspaceFromFiles(makePath().id);
+  assert.equal(result.changed, true);
+  assert.equal(result.manifest?.items.length, 300);
+  assert.equal(result.manifest?.items.find((item) => item.id === first.id)?.title, "Edited note");
+  assert.ok(!result.manifest?.items.some((item) => item.id === externalId));
 });
 
 test("meta updates touch only title, caption and links", (t) => {
