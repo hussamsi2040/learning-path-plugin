@@ -493,7 +493,7 @@ test("workspace.saveSource deduplicates: a re-filed document returns the existin
   }
 });
 
-test("workspace.saveSource rejects an unknown path and lets the store validate links", async () => {
+test("workspace.saveSource rejects invalid filings without leaving a new upload", async () => {
   const { host, directory } = hostWithPath();
   try {
     await assert.rejects(
@@ -524,7 +524,32 @@ test("workspace.saveSource rejects an unknown path and lets the store validate l
       /name must not be blank/,
     );
     const reopened = openLearningPathStore(directory);
-    assert.equal(reopened.workspace("path-linear-algebra"), null, "a rejected save writes nothing");
+    assert.equal(reopened.workspace("path-linear-algebra"), null);
+    assert.deepEqual(reopened.sources(), [], "no source index entry survives the rejected filing");
+    assert.deepEqual(reopened.listSourceIds(), [], "no converted Markdown file survives either");
+    assert.equal(host.events.some((event) => event.topic === "sources-changed" || event.topic === EVENT_WORKSPACE_CHANGED), false);
+  } finally {
+    close(host, directory);
+  }
+});
+
+test("a rejected workspace filing preserves an existing deduplicated upload", async () => {
+  const { host, directory } = hostWithPath();
+  try {
+    const markdown = "# Already in the source library";
+    const { reference } = await host.call<{ reference: { sourceId: string } }>("sources.save", {
+      name: "original.md", markdown,
+    });
+    await assert.rejects(host.call("workspace.saveSource", {
+      pathId: "path-linear-algebra",
+      name: "copy.md",
+      markdown,
+      links: [{ to: "n-nothing", rel: "grounds" }],
+    }), /unknown node id/);
+    const reopened = openLearningPathStore(directory);
+    assert.equal(reopened.workspace("path-linear-algebra"), null);
+    assert.deepEqual(reopened.sources(), [reference]);
+    assert.equal(reopened.readSource(reference.sourceId), markdown);
   } finally {
     close(host, directory);
   }

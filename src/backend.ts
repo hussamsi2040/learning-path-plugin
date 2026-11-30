@@ -1042,21 +1042,34 @@ export function activate(ctx: PluginBackendContext, options: BackendActivationOp
     if (value.links !== undefined && !Array.isArray(value.links)) {
       throw new Error("links must be an array.");
     }
-    const links = value.links ?? [];
+    const workspace = store.workspace(pathId);
     const saved = store.saveSource({ name, markdown });
-    const existing = store
-      .workspace(pathId)
-      ?.items.find((item) => item.kind === "source" && item.sourceId === saved.reference.sourceId);
+    const existing = workspace?.items.find(
+      (item) => item.kind === "source" && item.sourceId === saved.reference.sourceId,
+    );
     if (existing) {
       return { item: existing, reference: saved.reference, deduplicated: true, alreadyFiled: true };
     }
-    const item = store.saveWorkspaceItem(pathId, {
-      kind: "source",
-      title,
-      sourceId: saved.reference.sourceId,
-      addedBy: "learner",
-      links,
-    });
+    let item: WorkspaceItem;
+    try {
+      item = store.saveWorkspaceItem(pathId, {
+        kind: "source",
+        title,
+        sourceId: saved.reference.sourceId,
+        addedBy: "learner",
+        links: value.links ?? [],
+      });
+    } catch (error) {
+      // Only roll back this request's upload, never a pre-existing library entry.
+      if (!saved.deduplicated) {
+        try {
+          store.removeSource(saved.reference.sourceId);
+        } catch (rollbackError) {
+          throw new AggregateError([error, rollbackError], "Could not file the document or roll back its upload.");
+        }
+      }
+      throw error;
+    }
     if (!saved.deduplicated) {
       emit(EVENT_SOURCES_CHANGED, { sourceId: saved.reference.sourceId, deduplicated: false });
     }
